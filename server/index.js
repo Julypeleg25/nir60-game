@@ -1,0 +1,23 @@
+import express from 'express';
+import {createServer} from 'node:http';
+import {Server} from 'socket.io';
+import {fileURLToPath} from 'node:url';
+import {resolve} from 'node:path';
+import {Game} from './game.js';
+const app=express(), http=createServer(app), io=new Server(http,{maxHttpBufferSize:1_700_000,perMessageDeflate:false,allowRequest:(req,cb)=>{const origin=req.headers.origin;const host=req.headers.host;let allowed=!origin;try{if(origin)allowed=origin===process.env.PUBLIC_ORIGIN||new URL(origin).host===host||(['localhost:5173','127.0.0.1:5173'].includes(new URL(origin).host)&&['localhost:3000','127.0.0.1:3000','localhost:5173','127.0.0.1:5173'].includes(host))}catch{}cb(null,allowed)}});
+const game=new Game({onChange:r=>{for(const p of r.players.values())if(p.online&&p.socketId)io.to(p.socketId).emit('state',game.view(r,p))}});
+const sweep=setInterval(()=>game.sweep(),60_000);sweep.unref();
+app.disable('x-powered-by');app.use((req,res,next)=>{res.set({'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'});next()});
+app.get('/health',(_,res)=>res.json({ok:true}));
+const dist=fileURLToPath(new URL('../dist/',import.meta.url));app.use(express.static(dist));app.get(/.*/,(_,res)=>res.sendFile(resolve(dist,'index.html')));
+io.on('connection',socket=>{
+ let session=null, windowStart=Date.now(), count=0;
+ const handle=(event,fn)=>socket.on(event,async(data,ack)=>{if(typeof ack!=='function')return;try{if(Date.now()-windowStart>10000){windowStart=Date.now();count=0}if(++count>100)throw Error('יותר מדי פעולות. נסו שוב בעוד רגע.');const result=await fn(data??{});ack({ok:true,data:result})}catch(e){ack({ok:false,error:e.message||'משהו השתבש.'})}});
+ const enter=({room,player})=>{if(session)throw Error('יש לצאת מהחדר הנוכחי תחילה.');if(player.socketId&&player.socketId!==socket.id)io.sockets.sockets.get(player.socketId)?.disconnect(true);session={room,player};game.connected(room,player,socket.id);return {code:room.code,token:player.token,state:game.view(room,player)}};
+ const active=()=>{if(!session||game.rooms.get(session.room.code)!==session.room||session.player.socketId!==socket.id)throw Error('יש להצטרף לחדר תחילה.');return [session.room,session.player]};
+ handle('create',d=>{if(session)throw Error('אתם כבר בחדר.');return enter(game.create(d.name,d.icon))});handle('join',d=>{if(session)throw Error('אתם כבר בחדר.');return enter(game.join(d.code,d.name,d.icon))});handle('resume',d=>enter(game.resume(d.code,d.token)));
+ for(const [event,method] of Object.entries({settings:'settings',photoAdd:'addPhoto',photoLayout:'updatePhotoLayout',start:'start',submit:'submit',vote:'vote',advance:'advance',reset:'reset'}))handle(event,d=>game[method](...active(),d));
+ handle('photoRemove',d=>game.removePhoto(...active(),d.id));handle('photoGet',d=>game.getPhoto(...active(),d.id));
+ handle('leave',()=>{game.leave(...active());session=null});socket.on('disconnect',()=>{if(session)game.disconnected(session.room,session.player,socket.id)});
+});
+http.listen(Number(process.env.PORT)||3000,'0.0.0.0',()=>console.log('Meme Party server listening'));
